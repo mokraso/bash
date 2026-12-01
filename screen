@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+
+import sys
+from gi.repository import Gio, GLib
+
+BUS_NAME = "org.gnome.Mutter.DisplayConfig"
+OBJECT_PATH = "/org/gnome/Mutter/DisplayConfig"
+INTERFACE = "org.gnome.Mutter.DisplayConfig"
+
+EXTERNAL = "DP-2"
+LAPTOP = "eDP-1"
+
+LAPTOP_WIDTH = 1920
+LAPTOP_HEIGHT = 1200
+LAPTOP_SCALE = 1.25
+
+
+def get_proxy():
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    return Gio.DBusProxy.new_sync(
+        bus,
+        Gio.DBusProxyFlags.NONE,
+        None,
+        BUS_NAME,
+        OBJECT_PATH,
+        INTERFACE,
+        None,
+    )
+
+
+def call(proxy, method, parameters=None):
+    result = proxy.call_sync(
+        method,
+        parameters,
+        Gio.DBusCallFlags.NONE,
+        -1,
+        None,
+    )
+    return result.unpack()
+
+
+def get_current_mode(modes):
+    for mode in modes:
+        if mode[6].get("is-current", False):
+            return mode
+
+    for mode in modes:
+        if mode[6].get("is-preferred", False):
+            return mode
+
+    if not modes:
+        raise RuntimeError("Màn hình không có mode khả dụng.")
+
+    return modes[0]
+
+
+def get_laptop_mode(modes):
+    candidates = [
+        mode for mode in modes
+        if mode[1] == LAPTOP_WIDTH and mode[2] == LAPTOP_HEIGHT
+    ]
+
+    if not candidates:
+        raise RuntimeError(
+            f"Không tìm thấy mode {LAPTOP_WIDTH}x{LAPTOP_HEIGHT} "
+            f"cho {LAPTOP}."
+        )
+
+    for mode in candidates:
+        if mode[6].get("is-preferred", False):
+            return mode
+
+    return max(candidates, key=lambda mode: mode[3])
+
+
+def make_logical_monitor(
+    x, y, scale, transform, primary, connector, mode_name
+):
+    return (
+        x,
+        y,
+        scale,
+        transform,
+        primary,
+        [(connector, mode_name, {})],
+    )
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("on", "off"):
+        print(f"Usage: {sys.argv[0]} on|off")
+        sys.exit(2)
+
+    action = sys.argv[1]
+    proxy = get_proxy()
+
+    serial, physical_monitors, logical_monitors, _properties = call(
+        proxy, "GetCurrentState"
+    )
+
+    # Mỗi physical monitor có cấu trúc:
+    # ((connector, vendor, product, serial), modes, properties)
+    outputs = {}
+
+    for physical in physical_monitors:
+        monitor_info = physical[0]
+        connector = monitor_info[0]
+
+        outputs[connector] = {
+            "modes": physical[1],
+            "properties": physical[2],
+        }
+
+    if EXTERNAL not in outputs:
+        raise RuntimeError(f"Không tìm thấy màn hình {EXTERNAL}.")
+
+    if LAPTOP not in outputs:
+        raise RuntimeError(f"Không tìm thấy màn hình {LAPTOP}.")
+
+    ext_mode = get_current_mode(outputs[EXTERNAL]["modes"])
+
+    # Lấy scale và transform hiện tại của Lenovo.
+    ext_logical = None
+
+    for logical in logical_monitors:
+        connected_monitors = logical[5]
+
+        if any(monitor[0] == EXTERNAL for monitor in connected_monitors):
+            ext_logical = logical
+            break
+
+    if ext_logical is None:
+        raise RuntimeError(
+            f"Không tìm thấy logical monitor của {EXTERNAL}."
+        )
+
+    ext_scale = ext_logical[2]
+    ext_transform = ext_logical[3]
+
+    layout = []
+
+    if action == "on":
+        laptop_mode = get_laptop_mode(outputs[LAPTOP]["modes"])
+
+        # Chiều rộng logical của laptop: 1920 / 1.25 = 1536.
+        laptop_logical_width = round(LAPTOP_WIDTH / LAPTOP_SCALE)
+
+        # Laptop bên trái tại x=0.
+        layout.append(
+            make_logical_monitor(
+                0,
+                0,
+                LAPTOP_SCALE,
+                0,
+                False,
+                LAPTOP,
+                laptop_mode[0],
+            )
+        )
+
+        # Lenovo nằm ngay bên phải laptop, là màn hình chính.
+        layout.append(
+            make_logical_monitor(
+                laptop_logical_width,
+                0,
+                ext_scale,
+                ext_transform,
+                True,
+                EXTERNAL,
+                ext_mode[0],
+            )
+        )
+
+    else:
+        # Chỉ dùng Lenovo, đặt lại tại x=0.
+        layout.append(
+            make_logical_monitor(
+                0,
+                0,
+                ext_scale,
+                ext_transform,
+                True,
+                EXTERNAL,
+                ext_mode[0],
+            )
+        )
+
+    # method=1: áp dụng cấu hình tạm thời.
+    parameters = GLib.Variant(
+        "(uua(iiduba(ssa{sv}))a{sv})",
+        (
+            serial,
+            1,
+            layout,
+            {},
+        ),
+    )
+
+    call(proxy, "ApplyMonitorsConfig", parameters)
+
+    print(
+        "Đã bật màn hình laptop."
+        if action == "on"
+        else "Đã tắt màn hình laptop."
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(f"Lỗi: {exc}", file=sys.stderr)
+        sys.exit(1)

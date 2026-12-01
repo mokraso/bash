@@ -58,3 +58,21 @@ Cần: `fzf`, `git`, `bat` (tùy chọn), `docker`, `kubectl`. Phím chung: `alt
 | `dlogs [name]` | Chọn container rồi `docker logs -f` | `name` = bỏ qua fzf, theo dõi log container đó |
 | `klogs [name]` | Chọn pod rồi `kubectl logs -f` | `name` = bỏ qua fzf, theo dõi log pod đó |
 | `kns` | Chọn namespace rồi set cho context hiện tại | - |
+
+## screen
+
+Script Python (GNOME/Mutter, qua D-Bus) bật/tắt màn hình laptop (`eDP-1`) khi đang cắm màn hình ngoài (`DP-2`). Cấu hình áp dụng tạm thời (mất khi đăng xuất/khởi động lại).
+
+Cài đặt: copy vào `~/.local/bin` (cần `chmod +x`, và `~/.local/bin` nằm trong `PATH`):
+
+```bash
+cp ~/.local/data/mokraso-bash/screen ~/.local/bin/
+chmod +x ~/.local/bin/screen
+```
+
+Sử dụng:
+
+| Lệnh | Công dụng |
+|---|---|
+| `screen on` | Bật màn hình laptop, đặt bên trái màn hình ngoài (màn ngoài là màn hình chính) |
+| `screen off` | Tắt màn hình laptop, chỉ dùng màn hình ngoài |
