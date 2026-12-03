@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+
+PID_FILE="/tmp/reminder-${UID}.pid"
+SCRIPT_PATH="$(readlink -f "$0")"
+
+# ------------------------------------------
+# Worker mode
+# ------------------------------------------
+if [[ "${1:-}" == "--worker" ]]; then
+    INTERVAL="$2"
+
+    cleanup() {
+        if [[ "$(cat "$PID_FILE" 2>/dev/null)" == "$$" ]]; then
+            rm -f "$PID_FILE"
+        fi
+        exit 0
+    }
+
+    trap cleanup TERM INT
+
+    while true; do
+        sleep "$INTERVAL" &
+        wait $!
+
+        gdbus call --session \
+            --dest org.freedesktop.Notifications \
+            --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.Notify \
+            "Reminder" 0 "" \
+            "Work Reminder" \
+            "Kiểm tra tiến độ task và cập nhật next action nhé!" \
+            "[]" "{}" 10000 >/dev/null 2>&1
+    done
+fi
+
+# ------------------------------------------
+# Configuration
+# ------------------------------------------
+MODE="${1:-on}"
+MINUTES="${2:-30}"
+
+# Validate interval
+if [[ ! "$MINUTES" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: interval must be a positive integer (minutes)."
+    exit 1
+fi
+
+# ------------------------------------------
+# Get running worker PID
+# ------------------------------------------
+get_running_pid() {
+    [[ -f "$PID_FILE" ]] || return 1
+
+    local pid
+    local cmd
+
+    pid=$(cat "$PID_FILE")
+
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+
+    cmd=$(ps -p "$pid" -o args= 2>/dev/null)
+
+    [[ "$cmd" == *"$SCRIPT_PATH --worker"* ]] || return 1
+
+    echo "$pid"
+}
+
+# ------------------------------------------
+# Stop reminder
+# ------------------------------------------
+stop_reminder() {
+    local pid
+
+    pid=$(get_running_pid) || {
+        rm -f "$PID_FILE"
+        return 1
+    }
+
+    kill "$pid"
+
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 0.1
+    done
+
+    rm -f "$PID_FILE"
+    return 0
+}
+
+# ------------------------------------------
+# Main
+# ------------------------------------------
+case "$MODE" in
+    on)
+        # Check if already running
+        if PID=$(get_running_pid); then
+            CMD=$(ps -p "$PID" -o args=)
+            CURRENT_INTERVAL="${CMD##*--worker }"
+            CURRENT_MINUTES=$((CURRENT_INTERVAL / 60))
+
+            echo "Reminder is already running."
+            echo "Current period: ${CURRENT_MINUTES} minute(s)."
+            exit 0
+        fi
+
+        # Start new worker
+        INTERVAL=$((MINUTES * 60))
+
+        nohup "$SCRIPT_PATH" --worker "$INTERVAL" \
+            >/dev/null 2>&1 &
+
+        NEW_PID=$!
+        echo "$NEW_PID" > "$PID_FILE"
+
+        echo "Reminder started."
+        echo "Period: ${MINUTES} minute(s)."
+        echo "PID: $NEW_PID"
+        ;;
+
+    off)
+        if stop_reminder; then
+            echo "Reminder stopped."
+        else
+            echo "No reminder is currently running."
+        fi
+        ;;
+
+    *)
+        echo "Usage:"
+        echo "  reminder              Start (default 30 minutes)"
+        echo "  reminder on           Start (default 30 minutes)"
+        echo "  reminder on 15        Start every 15 minutes"
+        echo "  reminder off          Stop reminder"
+        exit 1
+        ;;
+esac
