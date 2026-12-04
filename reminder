@@ -1,136 +1,381 @@
 #!/usr/bin/env bash
 
-PID_FILE="/tmp/reminder-${UID}.pid"
-SCRIPT_PATH="$(readlink -f "$0")"
+# ============================================================
+# Reminder
+#
+# Usage:
+#   reminder             Start with default 30 minutes
+#   reminder on          Start with default 30 minutes
+#   reminder on 15       Start/update interval to 15 minutes
+#   reminder off         Stop reminder
+#   reminder status      Show status and countdown
+# ============================================================
 
-# ------------------------------------------
-# Worker mode
-# ------------------------------------------
-if [[ "${1:-}" == "--worker" ]]; then
-    INTERVAL="$2"
+set -u
+umask 077
+
+# ------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------
+
+DEFAULT_INTERVAL=30
+MAX_INTERVAL=1440
+
+RUNTIME_DIR="/tmp/reminder-${UID}"
+PID_FILE="${RUNTIME_DIR}/reminder.pid"
+STATE_FILE="${RUNTIME_DIR}/reminder.state"
+CONTROL_LOCK="${RUNTIME_DIR}/control.lock"
+WORKER_LOCK="${RUNTIME_DIR}/worker.lock"
+
+mkdir -p "$RUNTIME_DIR"
+chmod 700 "$RUNTIME_DIR"
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+
+# ------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------
+
+format_time() {
+    local seconds="$1"
+
+    (( seconds < 0 )) && seconds=0
+
+    printf "%02d:%02d:%02d" \
+        "$((seconds / 3600))" \
+        "$(((seconds % 3600) / 60))" \
+        "$((seconds % 60))"
+}
+
+read_state() {
+    INTERVAL=""
+    NEXT_TIME=""
+
+    [[ -f "$STATE_FILE" ]] || return 1
+
+    local -a state=()
+
+    mapfile -t state < "$STATE_FILE" || return 1
+
+    [[ ${#state[@]} -ge 2 ]] || return 1
+
+    INTERVAL="${state[0]}"
+    NEXT_TIME="${state[1]}"
+
+    [[ "$INTERVAL" =~ ^[0-9]+$ ]] || return 1
+    [[ "$NEXT_TIME" =~ ^[0-9]+$ ]] || return 1
+
+    return 0
+}
+
+write_state() {
+    local interval="$1"
+    local next_time="$2"
+
+    local tmp="${STATE_FILE}.$$"
+
+    printf '%s\n%s\n' "$interval" "$next_time" > "$tmp" &&
+        mv -f "$tmp" "$STATE_FILE"
+}
+
+is_running() {
+    [[ -f "$PID_FILE" ]] || return 1
+
+    local pid
+    pid=$(cat "$PID_FILE" 2>/dev/null) || return 1
+
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+
+    kill -0 "$pid" 2>/dev/null
+}
+
+get_remaining() {
+    local remaining=$((NEXT_TIME - $(date +%s)))
+
+    (( remaining < 0 )) && remaining=0
+
+    echo "$remaining"
+}
+
+# ------------------------------------------------------------
+# Worker
+# ------------------------------------------------------------
+
+worker() {
+
+    local running=1
+
+    # Ensure only one worker can run.
+    exec 9>"$WORKER_LOCK"
+
+    if ! flock -n 9; then
+        exit 1
+    fi
+
+    # Control lock is also used when updating the countdown.
+    exec 8>"$CONTROL_LOCK"
+
+    # Register worker PID.
+    echo "$$" > "$PID_FILE"
 
     cleanup() {
-        if [[ "$(cat "$PID_FILE" 2>/dev/null)" == "$$" ]]; then
-            rm -f "$PID_FILE"
+        running=0
+
+        local current_pid=""
+
+        current_pid=$(cat "$PID_FILE" 2>/dev/null || true)
+
+        if [[ "$current_pid" == "$$" ]]; then
+            rm -f "$PID_FILE" "$STATE_FILE"
         fi
+
         exit 0
     }
 
     trap cleanup TERM INT
 
-    while true; do
-        sleep "$INTERVAL" &
-        wait $!
+    # Main loop.
+    while (( running )); do
 
-        gdbus call --session \
-            --dest org.freedesktop.Notifications \
-            --object-path /org/freedesktop/Notifications \
-            --method org.freedesktop.Notifications.Notify \
-            "Reminder" 0 "" \
-            "Work Reminder" \
-            "Kiểm tra tiến độ task và cập nhật next action nhé!" \
-            "[]" "{}" 10000 >/dev/null 2>&1
+        if ! read_state; then
+            sleep 1
+            continue
+        fi
+
+        local now
+        now=$(date +%s)
+
+        # Countdown has finished.
+        if (( now >= NEXT_TIME )); then
+
+            local should_notify=0
+
+            # Synchronize with external configuration updates.
+            flock -x 8
+
+            if read_state; then
+
+                now=$(date +%s)
+
+                if (( now >= NEXT_TIME )); then
+
+                    local interval_seconds=$((INTERVAL * 60))
+                    local next_time=$((now + interval_seconds))
+
+                    # Start the next countdown.
+                    write_state "$INTERVAL" "$next_time"
+
+                    should_notify=1
+                fi
+            fi
+
+            flock -u 8
+
+            # Send notification.
+            if (( should_notify )); then
+
+                if command -v notify-send >/dev/null 2>&1; then
+
+                    notify-send \
+                        --urgency=normal \
+                        --expire-time=10000 \
+                        "Reminder" \
+                        "Time to take a break! (${INTERVAL} minutes)"
+
+                fi
+
+            fi
+        fi
+
+        # Poll once per second.
+        sleep 1
+
     done
-fi
-
-# ------------------------------------------
-# Configuration
-# ------------------------------------------
-MODE="${1:-on}"
-MINUTES="${2:-30}"
-
-# Validate interval
-if [[ ! "$MINUTES" =~ ^[1-9][0-9]*$ ]]; then
-    echo "Error: interval must be a positive integer (minutes)."
-    exit 1
-fi
-
-# ------------------------------------------
-# Get running worker PID
-# ------------------------------------------
-get_running_pid() {
-    [[ -f "$PID_FILE" ]] || return 1
-
-    local pid
-    local cmd
-
-    pid=$(cat "$PID_FILE")
-
-    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-    kill -0 "$pid" 2>/dev/null || return 1
-
-    cmd=$(ps -p "$pid" -o args= 2>/dev/null)
-
-    [[ "$cmd" == *"$SCRIPT_PATH --worker"* ]] || return 1
-
-    echo "$pid"
 }
 
-# ------------------------------------------
-# Stop reminder
-# ------------------------------------------
-stop_reminder() {
-    local pid
+# ------------------------------------------------------------
+# Start / Update
+# ------------------------------------------------------------
 
-    pid=$(get_running_pid) || {
-        rm -f "$PID_FILE"
+start_reminder() {
+
+    local interval="$1"
+
+    if ! [[ "$interval" =~ ^[0-9]+$ ]] ||
+        (( interval < 1 || interval > MAX_INTERVAL )); then
+
+        echo "Error: Interval must be between 1 and ${MAX_INTERVAL} minutes."
+        return 1
+    fi
+
+    # Serialize start/update operations.
+    exec 8>"$CONTROL_LOCK"
+    flock -x 8
+
+    local now
+    now=$(date +%s)
+
+    local next_time
+    next_time=$((now + interval * 60))
+
+    # Existing worker: update configuration.
+    if is_running; then
+
+        write_state "$interval" "$next_time" || {
+            echo "Error: Cannot update reminder state."
+            return 1
+        }
+
+        echo "Reminder updated successfully."
+        echo "--------------------------------"
+        echo "Interval         : ${interval} minutes"
+        echo "Next reminder in : $(format_time "$((interval * 60))")"
+        echo "--------------------------------"
+
+        return 0
+    fi
+
+    # Remove stale state.
+    rm -f "$PID_FILE" "$STATE_FILE"
+
+    write_state "$interval" "$next_time" || {
+        echo "Error: Cannot initialize reminder state."
         return 1
     }
 
-    kill "$pid"
+    echo "Starting reminder..."
+    echo "Interval: ${interval} minutes"
 
-    while kill -0 "$pid" 2>/dev/null; do
-        sleep 0.1
-    done
+    # Launch detached worker.
+    nohup "$SELF" --worker \
+        </dev/null >/dev/null 2>&1 8>&- &
 
-    rm -f "$PID_FILE"
-    return 0
-}
+    # Wait for worker registration.
+    local attempts=0
 
-# ------------------------------------------
-# Main
-# ------------------------------------------
-case "$MODE" in
-    on)
-        # Check if already running
-        if PID=$(get_running_pid); then
-            CMD=$(ps -p "$PID" -o args=)
-            CURRENT_INTERVAL="${CMD##*--worker }"
-            CURRENT_MINUTES=$((CURRENT_INTERVAL / 60))
+    while (( attempts < 30 )); do
 
-            echo "Reminder is already running."
-            echo "Current period: ${CURRENT_MINUTES} minute(s)."
-            exit 0
+        if is_running; then
+            echo "Reminder started successfully."
+            return 0
         fi
 
-        # Start new worker
-        INTERVAL=$((MINUTES * 60))
+        sleep 0.1
+        ((attempts++))
+    done
 
-        nohup "$SCRIPT_PATH" --worker "$INTERVAL" \
-            >/dev/null 2>&1 &
+    echo "Error: Failed to start reminder."
 
-        NEW_PID=$!
-        echo "$NEW_PID" > "$PID_FILE"
+    rm -f "$PID_FILE" "$STATE_FILE"
 
-        echo "Reminder started."
-        echo "Period: ${MINUTES} minute(s)."
-        echo "PID: $NEW_PID"
+    return 1
+}
+
+# ------------------------------------------------------------
+# Stop
+# ------------------------------------------------------------
+
+stop_reminder() {
+
+    exec 8>"$CONTROL_LOCK"
+    flock -x 8
+
+    if ! is_running; then
+
+        echo "Reminder is not running."
+
+        rm -f "$PID_FILE" "$STATE_FILE"
+
+        return 0
+    fi
+
+    local pid
+    pid=$(cat "$PID_FILE")
+
+    echo "Stopping reminder..."
+
+    kill -TERM "$pid" 2>/dev/null || true
+
+    local attempts=0
+
+    while kill -0 "$pid" 2>/dev/null &&
+        (( attempts < 30 )); do
+
+        sleep 0.1
+        ((attempts++))
+
+    done
+
+    # Force stop if graceful shutdown failed.
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+
+    rm -f "$PID_FILE" "$STATE_FILE"
+
+    echo "Reminder stopped."
+
+}
+
+# ------------------------------------------------------------
+# Status
+# ------------------------------------------------------------
+
+show_status() {
+
+    exec 8>"$CONTROL_LOCK"
+    flock -x 8
+
+    if ! is_running; then
+        echo "Reminder is not running."
+        return 0
+    fi
+
+    if ! read_state; then
+        echo "Reminder is running, but state is unavailable."
+        return 1
+    fi
+
+    local remaining
+    remaining=$(get_remaining)
+
+    echo "Reminder is running."
+    echo "--------------------------------"
+    echo "Interval         : ${INTERVAL} minutes"
+    echo "Next reminder in : $(format_time "$remaining")"
+    echo "--------------------------------"
+
+}
+
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
+
+case "${1:-on}" in
+
+    --worker)
+        worker
+        ;;
+
+    on)
+        start_reminder "${2:-$DEFAULT_INTERVAL}"
         ;;
 
     off)
-        if stop_reminder; then
-            echo "Reminder stopped."
-        else
-            echo "No reminder is currently running."
-        fi
+        stop_reminder
+        ;;
+
+    status)
+        show_status
         ;;
 
     *)
         echo "Usage:"
-        echo "  reminder              Start (default 30 minutes)"
-        echo "  reminder on           Start (default 30 minutes)"
-        echo "  reminder on 15        Start every 15 minutes"
-        echo "  reminder off          Stop reminder"
+        echo "  reminder"
+        echo "  reminder on [minutes]"
+        echo "  reminder off"
+        echo "  reminder status"
         exit 1
         ;;
+
 esac
