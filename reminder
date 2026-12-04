@@ -351,10 +351,22 @@ show_status() {
 # Main
 # ------------------------------------------------------------
 
-case "${1:-on}" in
+case "${1:-}" in
 
     --worker)
         worker
+        ;;
+
+    "")
+        # Default behavior:
+        # Running -> show status
+        # Not running -> start with 30 minutes
+
+        if is_running; then
+            show_status
+        else
+            start_reminder "$DEFAULT_INTERVAL"
+        fi
         ;;
 
     on)
