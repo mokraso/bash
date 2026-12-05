@@ -7,16 +7,15 @@ BUS_NAME = "org.gnome.Mutter.DisplayConfig"
 OBJECT_PATH = "/org/gnome/Mutter/DisplayConfig"
 INTERFACE = "org.gnome.Mutter.DisplayConfig"
 
-EXTERNAL = "DP-2"
 LAPTOP = "eDP-1"
+LAPTOP_SCALE = 1.25
 
-LAPTOP_WIDTH = 1920
-LAPTOP_HEIGHT = 1200
-LAPTOP_SCALE = 1
+METHOD = 1
 
 
 def get_proxy():
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
     return Gio.DBusProxy.new_sync(
         bus,
         Gio.DBusProxyFlags.NONE,
@@ -39,7 +38,64 @@ def call(proxy, method, parameters=None):
     return result.unpack()
 
 
-def get_current_mode(modes):
+def get_state(proxy):
+    serial, physical, logical, properties = call(
+        proxy, "GetCurrentState"
+    )
+
+    outputs = {}
+
+    for item in physical:
+        info = item[0]
+        connector = info[0]
+
+        outputs[connector] = {
+            "vendor": info[1],
+            "product": info[2],
+            "serial": info[3],
+            "modes": item[1],
+            "properties": item[2],
+            "builtin": item[2].get("is-builtin", False),
+        }
+
+    return serial, outputs, logical, properties
+
+
+def get_external(outputs):
+    candidates = [
+        name for name, output in outputs.items()
+        if not output["builtin"]
+    ]
+
+    if len(candidates) > 1:
+        raise RuntimeError(
+            "Phát hiện nhiều màn hình rời: "
+            + ", ".join(candidates)
+        )
+
+    return candidates[0] if candidates else None
+
+
+def find_logical(logicals, connector):
+    if connector is None:
+        return None
+
+    for logical in logicals:
+        for monitor in logical[5]:
+            if monitor[0] == connector:
+                return logical
+
+    return None
+
+
+def get_mode(modes, logical=None):
+    if logical is not None:
+        current_name = logical[5][0][1]
+
+        for mode in modes:
+            if mode[0] == current_name:
+                return mode
+
     for mode in modes:
         if mode[6].get("is-current", False):
             return mode
@@ -49,32 +105,30 @@ def get_current_mode(modes):
             return mode
 
     if not modes:
-        raise RuntimeError("Màn hình không có mode khả dụng.")
+        raise RuntimeError("Không có mode khả dụng.")
 
     return modes[0]
 
 
-def get_laptop_mode(modes):
-    candidates = [
-        mode for mode in modes
-        if mode[1] == LAPTOP_WIDTH and mode[2] == LAPTOP_HEIGHT
-    ]
-
-    if not candidates:
-        raise RuntimeError(
-            f"Không tìm thấy mode {LAPTOP_WIDTH}x{LAPTOP_HEIGHT} "
-            f"cho {LAPTOP}."
-        )
-
-    for mode in candidates:
-        if mode[6].get("is-preferred", False):
-            return mode
-
-    return max(candidates, key=lambda mode: mode[3])
+def get_scale(logical, mode, default=1.0):
+    return logical[2] if logical else default
 
 
-def make_logical_monitor(
-    x, y, scale, transform, primary, connector, mode_name
+def get_transform(logical):
+    return logical[3] if logical else 0
+
+
+def get_width(mode, scale, transform):
+    width, height = mode[1], mode[2]
+
+    if transform in (1, 3, 5, 7):
+        width, height = height, width
+
+    return round(width / scale)
+
+
+def make_monitor(
+    x, y, scale, transform, primary, connector, mode
 ):
     return (
         x,
@@ -82,127 +136,276 @@ def make_logical_monitor(
         scale,
         transform,
         primary,
-        [(connector, mode_name, {})],
+        [(connector, mode[0], {})],
     )
 
 
-def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("on", "off"):
-        print(f"Usage: {sys.argv[0]} on|off")
-        sys.exit(2)
-
-    action = sys.argv[1]
-    proxy = get_proxy()
-
-    serial, physical_monitors, logical_monitors, _properties = call(
-        proxy, "GetCurrentState"
+def build_layout(
+    outputs,
+    logicals,
+    external,
+    laptop_on,
+    external_on,
+    position="right",
+):
+    laptop_logical = find_logical(logicals, LAPTOP)
+    laptop_mode = get_mode(
+        outputs[LAPTOP]["modes"], laptop_logical
     )
 
-    # Mỗi physical monitor có cấu trúc:
-    # ((connector, vendor, product, serial), modes, properties)
-    outputs = {}
+    laptop_scale = get_scale(
+        laptop_logical, laptop_mode, LAPTOP_SCALE
+    )
+    laptop_transform = get_transform(laptop_logical)
 
-    for physical in physical_monitors:
-        monitor_info = physical[0]
-        connector = monitor_info[0]
+    external_mode = None
+    external_scale = None
+    external_transform = None
 
-        outputs[connector] = {
-            "modes": physical[1],
-            "properties": physical[2],
-        }
-
-    if EXTERNAL not in outputs:
-        raise RuntimeError(f"Không tìm thấy màn hình {EXTERNAL}.")
-
-    if LAPTOP not in outputs:
-        raise RuntimeError(f"Không tìm thấy màn hình {LAPTOP}.")
-
-    ext_mode = get_current_mode(outputs[EXTERNAL]["modes"])
-
-    # Lấy scale và transform hiện tại của Lenovo.
-    ext_logical = None
-
-    for logical in logical_monitors:
-        connected_monitors = logical[5]
-
-        if any(monitor[0] == EXTERNAL for monitor in connected_monitors):
-            ext_logical = logical
-            break
-
-    if ext_logical is None:
-        raise RuntimeError(
-            f"Không tìm thấy logical monitor của {EXTERNAL}."
+    if external is not None:
+        external_logical = find_logical(logicals, external)
+        external_mode = get_mode(
+            outputs[external]["modes"], external_logical
         )
+        external_scale = get_scale(
+            external_logical, external_mode, 1.0
+        )
+        external_transform = get_transform(external_logical)
 
-    ext_scale = ext_logical[2]
-    ext_transform = ext_logical[3]
+    if not laptop_on and not external_on:
+        raise RuntimeError("Không thể tắt cả hai màn hình.")
 
     layout = []
 
-    if action == "on":
-        laptop_mode = get_laptop_mode(outputs[LAPTOP]["modes"])
+    if laptop_on and external_on:
+        laptop_width = get_width(
+            laptop_mode, laptop_scale, laptop_transform
+        )
+        external_width = get_width(
+            external_mode, external_scale, external_transform
+        )
 
-        # Chiều rộng logical của laptop: 1920 / 1.25 = 1536.
-        laptop_logical_width = round(LAPTOP_WIDTH / LAPTOP_SCALE)
+        if position == "left":
+            layout.append(
+                make_monitor(
+                    0, 0,
+                    external_scale,
+                    external_transform,
+                    False,
+                    external,
+                    external_mode,
+                )
+            )
 
-        # Laptop bên trái tại x=0.
+            layout.append(
+                make_monitor(
+                    external_width, 0,
+                    laptop_scale,
+                    laptop_transform,
+                    True,
+                    LAPTOP,
+                    laptop_mode,
+                )
+            )
+
+        else:
+            layout.append(
+                make_monitor(
+                    0, 0,
+                    laptop_scale,
+                    laptop_transform,
+                    False,
+                    LAPTOP,
+                    laptop_mode,
+                )
+            )
+
+            layout.append(
+                make_monitor(
+                    laptop_width, 0,
+                    external_scale,
+                    external_transform,
+                    True,
+                    external,
+                    external_mode,
+                )
+            )
+
+    elif laptop_on:
         layout.append(
-            make_logical_monitor(
-                0,
-                0,
-                LAPTOP_SCALE,
-                0,
-                False,
+            make_monitor(
+                0, 0,
+                laptop_scale,
+                laptop_transform,
+                True,
                 LAPTOP,
-                laptop_mode[0],
+                laptop_mode,
             )
         )
 
-        # Lenovo nằm ngay bên phải laptop, là màn hình chính.
+    elif external_on:
+        if external is None:
+            raise RuntimeError("Không phát hiện màn hình rời.")
+
         layout.append(
-            make_logical_monitor(
-                laptop_logical_width,
-                0,
-                ext_scale,
-                ext_transform,
+            make_monitor(
+                0, 0,
+                external_scale,
+                external_transform,
                 True,
-                EXTERNAL,
-                ext_mode[0],
+                external,
+                external_mode,
             )
         )
 
-    else:
-        # Chỉ dùng Lenovo, đặt lại tại x=0.
-        layout.append(
-            make_logical_monitor(
-                0,
-                0,
-                ext_scale,
-                ext_transform,
-                True,
-                EXTERNAL,
-                ext_mode[0],
-            )
-        )
+    return layout
 
-    # method=1: áp dụng cấu hình tạm thời.
+
+def apply(proxy, serial, layout):
     parameters = GLib.Variant(
         "(uua(iiduba(ssa{sv}))a{sv})",
-        (
-            serial,
-            1,
-            layout,
-            {},
-        ),
+        (serial, METHOD, layout, {}),
     )
 
     call(proxy, "ApplyMonitorsConfig", parameters)
 
-    print(
-        "Đã bật màn hình laptop."
-        if action == "on"
-        else "Đã tắt màn hình laptop."
+
+def status(outputs, logicals, external):
+    print("\n========== SCREEN STATUS ==========")
+
+    for number, connector in (
+        (1, LAPTOP),
+        (2, external),
+    ):
+        if connector is None:
+            print("[2] External: NOT CONNECTED")
+            continue
+
+        output = outputs[connector]
+        logical = find_logical(logicals, connector)
+
+        print(
+            f"\n[{number}] "
+            f"{'ON' if logical else 'OFF'}"
+        )
+        print(f"  Connector : {connector}")
+        print(f"  Model     : {output['vendor']} {output['product']}")
+
+        if logical:
+            print(f"  Resolution: {logical[5][0][1]}")
+            print(f"  Scale     : {logical[2]}")
+            print(f"  Position  : ({logical[0]}, {logical[1]})")
+            print(f"  Primary   : {logical[4]}")
+
+    print("\n===================================")
+
+
+def main():
+    args = sys.argv[1:]
+
+    if not args or args == ["status"]:
+        action = "status"
+    elif len(args) == 2:
+        screen, action = args
+    else:
+        raise RuntimeError(
+            "Usage:\n"
+            "  screen status\n"
+            "  screen 1 on|off\n"
+            "  screen 2 on|off|left|right"
+        )
+
+    proxy = get_proxy()
+    serial, outputs, logicals, _ = get_state(proxy)
+
+    if LAPTOP not in outputs:
+        raise RuntimeError(f"Không tìm thấy laptop {LAPTOP}.")
+
+    external = get_external(outputs)
+
+    if action == "status":
+        status(outputs, logicals, external)
+        return
+
+    if screen not in ("1", "2"):
+        raise RuntimeError("Screen chỉ nhận 1 hoặc 2.")
+
+    if screen == "1":
+        if action not in ("on", "off"):
+            raise RuntimeError("Screen 1 chỉ hỗ trợ on/off.")
+
+        if action == "off":
+            if external is None:
+                raise RuntimeError(
+                    "Không tìm thấy màn hình rời. "
+                    "Từ chối tắt màn hình laptop."
+                )
+
+            external_logical = find_logical(logicals, external)
+
+            if external_logical is None:
+                raise RuntimeError(
+                    "Màn hình rời hiện không hoạt động. "
+                    "Hãy bật screen 2 trước."
+                )
+
+            laptop_on = False
+            external_on = True
+
+        else:
+            laptop_on = True
+            external_on = find_logical(logicals, external) is not None
+
+            if external is not None and not external_on:
+                # Bật laptop độc lập, không tự bật màn hình rời.
+                external_on = False
+
+    else:
+        if external is None:
+            raise RuntimeError(
+                "Không phát hiện màn hình rời."
+            )
+
+        if action not in ("on", "off", "left", "right"):
+            raise RuntimeError(
+                "Screen 2 chỉ hỗ trợ on/off/left/right."
+            )
+
+        if action == "off":
+            laptop_on = True
+            external_on = False
+            position = "right"
+
+        elif action == "on":
+            laptop_on = True
+            external_on = True
+            position = "right"
+
+        else:
+            laptop_on = True
+            external_on = True
+            position = action
+
+    if screen == "1":
+        position = "right"
+
+    layout = build_layout(
+        outputs,
+        logicals,
+        external,
+        laptop_on,
+        external_on,
+        position,
     )
+
+    apply(proxy, serial, layout)
+
+    print("Đã cập nhật cấu hình màn hình.")
+    print(f"Laptop  : {'ON' if laptop_on else 'OFF'}")
+    print(f"External: {'ON' if external_on else 'OFF'}")
+
+    if external_on and laptop_on:
+        print(f"Position: External {position} of laptop")
 
 
 if __name__ == "__main__":
