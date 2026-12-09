@@ -55,7 +55,20 @@ gita() {
   }
 
   local claude_file="$git_root/CLAUDE.md"
-  local git_claude_file="$git_root/.git/CLAUDE.md"
+  # Worktree: .git là file, nên dùng git-dir thực tế (absolute)
+  local git_dir git_common_dir
+  git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null) || {
+    echo "❌ Cannot resolve git dir"
+    return 1
+  }
+  git_common_dir=$(cd "$git_dir" && cd "$(git rev-parse --git-common-dir)" && pwd)
+  local git_claude_file="$git_dir/CLAUDE.md"
+  local allow_claude_log=""
+  if [[ -f "$git_dir/allow-claude.log" ]]; then
+    allow_claude_log="$git_dir/allow-claude.log"
+  elif [[ -f "$git_common_dir/allow-claude.log" ]]; then
+    allow_claude_log="$git_common_dir/allow-claude.log"
+  fi
 
   # -----------------------------
   # Handle push enable/disable
@@ -99,7 +112,7 @@ gita() {
     echo -e "\033[1;31mIf this large commit is intentional, run manually:\033[0m"
     echo
     echo "git add -A"
-    if [[ -f "$claude_file" && ! -f "$git_root/.git/allow-claude.log" ]]; then
+    if [[ -f "$claude_file" && -z "$allow_claude_log" ]]; then
       echo "git reset CLAUDE.md"
     fi
     echo "git commit -m \"$TEMP_GIT_COMMIT_MESSAGE\""
@@ -114,7 +127,7 @@ gita() {
   # Handle CLAUDE.md + Git operations
   # -----------------------------
   if [[ -f "$claude_file" ]]; then
-    if [[ -f "$git_root/.git/allow-claude.log" ]]; then
+    if [[ -n "$allow_claude_log" ]]; then
       # allow-claude.log exists: commit CLAUDE.md as normal file
       echo "✓ Committing CLAUDE.md due to allow-claude.log present"
       git add -A || return 1
