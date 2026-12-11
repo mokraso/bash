@@ -15,9 +15,13 @@ def gen_with_s3(paths: list[str]) -> str:
         if not s3_path:
             continue
 
+        # schema = phần trước "/" cuối cùng, table_name = từ "/" cuối cùng đến hết
+        schema, _, table_name = s3_path.rpartition("/")
+
         queries.append(
             f"SELECT {idx} AS ord, "
-            f"'{s3_path}' AS s3_path, "
+            f"'{schema}' AS `schema`, "
+            f"'{table_name}' AS table_name, "
             f"count(1) AS cnt "
             f"FROM delta.`{S3_BUCKET}/{s3_path}`"
         )
@@ -37,10 +41,12 @@ def gen_with_clickhouse(tables: list[str]) -> str:
             continue
 
         from_table = quote_clickhouse_identifier(table_name)
+        schema, _, table = table_name.rpartition(".")
 
         queries.append(
             f"SELECT {idx} AS ord, "
-            f"'{table_name}' AS table_name, "
+            f"'{schema}' AS `schema`, "
+            f"'{table}' AS table_name, "
             f"count(1) AS cnt "
             f"FROM {from_table}"
         )
