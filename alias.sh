@@ -12,6 +12,9 @@ alias lmp3='cvlc --random --extraintf rc --rc-fake-tty $d/lai-2-temp/*.mp3'
 # enter to custom ubuntu
 alias cu='$d/mokraso-bash/custom-ubuntu/start.sh'
 
+# edit task
+alias etask='vi $d/lai-2-temp-work/01.vg-task.md'
+
 calc() {
     python3 -c "print(f'{($*):,}'.replace(',', '.'))"
 }

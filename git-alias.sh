@@ -403,6 +403,15 @@ gitmr() {
   host="${host#ssh.}"; host="${host#altssh.}"
   base="https://$host/$repo_path"
 
+  # open url in default browser (detached, silent)
+  _mr_open() {
+    if command -v xdg-open >/dev/null 2>&1; then
+      nohup xdg-open "$1" >/dev/null 2>&1 &!
+    elif command -v open >/dev/null 2>&1; then
+      open "$1" >/dev/null 2>&1
+    fi
+  }
+
   # build the MR link for a given target branch
   _mr_link() {
     local src="${branch//\//%2F}" dst="${1//\//%2F}"
@@ -416,28 +425,33 @@ gitmr() {
   if [[ $# -eq 0 ]]; then
     # no arg: print both links, colored (1 = green, 2 = yellow)
     local -a colors=($'\e[1;32m' $'\e[1;33m')
-    local i t
+    local i t link
     for i in 1 2; do
       t="${GIT_BRANCHES[$i]}"
       [[ "$branch" == "$t" ]] && continue
-      printf '%s%-8s%s %s\n' "${colors[$i]}" "→ $t" $'\e[0m' "$(_mr_link "$t")"
+      link="$(_mr_link "$t")"
+      printf '%s%-8s%s %s\n' "${colors[$i]}" "→ $t" $'\e[0m' "$link"
+      _mr_open "$link"
     done
-    unfunction _mr_link
+    unfunction _mr_link _mr_open
     return 0
   fi
 
   target=$(_git_branch_name "$mode") || {
     echo "❌ Invalid mode '$mode' (1 = ${GIT_BRANCHES[1]}, 2 = ${GIT_BRANCHES[2]})"
-    unfunction _mr_link
+    unfunction _mr_link _mr_open
     return 1
   }
 
   if [[ "$branch" == "$target" ]]; then
     echo "❌ Current branch is already '$target'"
-    unfunction _mr_link
+    unfunction _mr_link _mr_open
     return 1
   fi
 
-  _mr_link "$target"
-  unfunction _mr_link
+  local link
+  link="$(_mr_link "$target")"
+  echo "$link"
+  _mr_open "$link"
+  unfunction _mr_link _mr_open
 }
