@@ -12,8 +12,13 @@ alias lmp3='cvlc --random --extraintf rc --rc-fake-tty $d/lai-2-temp/*.mp3'
 # enter to custom ubuntu
 alias cu='$d/mokraso-bash/custom-ubuntu/start.sh'
 
-# edit task
-alias etask='vi $d/lai-2-temp-work/01.vg-task.md'
+etask() {
+    local dir="$d/lai-2-temp-work/01.vg"   # sửa đường dẫn folder ở đây
+    local name="${1:-README}"             # không truyền gì thì là readme
+
+    mkdir -p "$dir"
+    vi "$dir/${name%.md}.md"
+}
 
 calc() {
     python3 -c "print(f'{($*):,}'.replace(',', '.'))"
