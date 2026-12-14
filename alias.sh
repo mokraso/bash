@@ -13,10 +13,22 @@ alias lmp3='cvlc --random --extraintf rc --rc-fake-tty $d/lai-2-temp/*.mp3'
 alias cu='$d/mokraso-bash/custom-ubuntu/start.sh'
 
 etask() {
-    local dir="$d/lai-2-temp-work/01.vg"   # sửa đường dẫn folder ở đây
-    local name="${1:-README}"             # không truyền gì thì là readme
+    local dir="$d/lai-2-temp-work/task"
+    local name="${1:-readme}"
+    local f
 
     mkdir -p "$dir"
+
+    # etask ls: liệt kê các task đang có
+    if [[ "$name" == "ls" ]]; then
+        for f in "$dir"/*.md; do
+            [[ -e "$f" ]] || continue
+            f="${f##*/}"
+            echo "${f%.md}"
+        done
+        return
+    fi
+
     vi "$dir/${name%.md}.md"
 }
 
