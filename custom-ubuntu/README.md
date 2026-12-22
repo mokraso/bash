@@ -31,6 +31,10 @@ Vào shell của container:
 docker compose exec cnginx bash
 ```
 
+```bash
+docker exec -u root -it de1b5b4799ac bash
+```
+
 Sau khi vào container:
 
 ```bash

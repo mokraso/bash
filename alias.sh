@@ -13,8 +13,8 @@ alias lmp3='cvlc --random --extraintf rc --rc-fake-tty $d/lai-2-temp/*.mp3'
 alias cu='$d/mokraso-bash/custom-ubuntu/start.sh'
 
 etask() {
-    local dir="$d/lai-2-temp-work/task"
-    local name="${1:-readme}"
+    local dir="$d/lai-2-temp-work/01.vg"
+    local name="${1:-README}"
     local f
 
     mkdir -p "$dir"
